@@ -365,6 +365,60 @@ async function osrmRoutes(coords) {
   return null;
 }
 
+// Single OSRM driving route THROUGH all waypoints in order (no alternatives).
+async function osrmPath(coords) {
+  const path = `/route/v1/driving/${coords}?overview=full&geometries=geojson`;
+  for (const host of OSRM_HOSTS) {
+    try {
+      const r = await axios.get(host + path, { headers: { "User-Agent": UA }, timeout: 15000 });
+      if (r.data && r.data.code === "Ok" && Array.isArray(r.data.routes) && r.data.routes.length) {
+        return r.data.routes[0];
+      }
+    } catch (e) {
+      console.warn("osrm path host failed:", host, e.response && e.response.status, e.message);
+    }
+  }
+  return null;
+}
+
+// ============================================================
+// POST /api/route-path   { points: [{ lat, lon }, ... in order] }
+// → { geometry:[[lon,lat],...], distance, duration } — the ACTUAL road route
+// passing through EVERY stop in order (From → stop1 → … → To). Cached.
+// Used by the bus-route map so the line follows roads through all stops.
+// ============================================================
+const routePathCache = new Map();
+router.post("/route-path", async (req, res) => {
+  try {
+    const pts = (Array.isArray(req.body && req.body.points) ? req.body.points : [])
+      .map((p) => ({ lat: Number(p.lat), lon: Number(p.lon) }))
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon))
+      .slice(0, 25); // OSRM public limit safety
+    if (pts.length < 2) return res.json({ geometry: null });
+
+    const key = pts.map((p) => p.lat.toFixed(4) + "," + p.lon.toFixed(4)).join(";");
+    const hit = routePathCache.get(key);
+    if (hit && Date.now() - hit.t < 24 * 60 * 60 * 1000) return res.json(hit.data);
+
+    const coords = pts.map((p) => `${p.lon},${p.lat}`).join(";");
+    const route = await osrmPath(coords);
+    if (!route) return res.json({ geometry: null, error: "Routing service unavailable" });
+
+    const data = {
+      geometry: route.geometry.coordinates, // [[lon, lat], ...]
+      distance: fmtKm(route.distance),
+      duration: fmtDur(route.duration),
+      distanceKm: Number((route.distance / 1000).toFixed(2)),
+      durationMin: Math.round(route.duration / 60),
+    };
+    routePathCache.set(key, { t: Date.now(), data });
+    return res.json(data);
+  } catch (err) {
+    console.error("route-path error:", err.message);
+    return res.json({ geometry: null });
+  }
+});
+
 router.get("/route", async (req, res) => {
   try {
     const { fromLat, fromLng, toLat, toLng } = req.query;
