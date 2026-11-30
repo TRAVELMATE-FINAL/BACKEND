@@ -1478,7 +1478,18 @@ router.get("/:id/details", async (req, res) => {
       });
     }
 
-    if (isRideExpired(ride)) {
+    // ── Role-based access ──────────────────────────────────────────────────
+    // The viewer is identified by their own ?phone=. The RIDE POSTER (owner)
+    // may ALWAYS see their complete ride details — right after posting, before
+    // any booking, and whether or not the ride has expired. A passenger sees the
+    // private details ONLY once they hold a confirmed + PAID booking. Everyone
+    // else sees the neutral, non-identifying listing.
+    const viewerPhone = String(req.query.phone || "").trim();
+    const isOwner = !!viewerPhone && samePhone(ride.userPhone, viewerPhone);
+
+    // Expired rides return a minimal payload to the public, but the owner still
+    // gets their full details (so they can always review their own ride).
+    if (isRideExpired(ride) && !isOwner) {
       return res.status(200).json({
         success: true,
         expired: true,
@@ -1489,11 +1500,9 @@ router.get("/:id/details", async (req, res) => {
 
     const user = await findUserByPhone(ride.userPhone);
 
-    // PRIVACY: identify the viewer by their own ?phone= and reveal the real
-    // driver identity + vehicle details ONLY when they hold a confirmed + paid
-    // booking for this ride. Otherwise everything identifying is withheld.
-    const viewerPhone = String(req.query.phone || "").trim();
-    const maySee = await viewerMaySeePrivate(ride._id, viewerPhone);
+    // Reveal private identity + vehicle details to the owner, or to a confirmed
+    // + paid passenger. Everyone else gets the neutral label.
+    const maySee = isOwner || await viewerMaySeePrivate(ride._id, viewerPhone);
 
     // Phones can be stored as +91… / 91… / bare 10-digits. Match any of
     // those forms when counting the driver's total posts.
@@ -1554,6 +1563,7 @@ router.get("/:id/details", async (req, res) => {
           createdAt: ride.createdAt,
           status: rideStatusLabel(ride),
         },
+        isViewerOwner: isOwner, // true when the poster is viewing their own ride
         driver: {
           // Identity is revealed ONLY to a confirmed, paid rider (maySee).
           // Before that the viewer sees a neutral, non-identifying label.
