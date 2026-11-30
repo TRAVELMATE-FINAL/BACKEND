@@ -43,7 +43,10 @@ function rideStatusLabel(ride) {
   if (ride.status === "completed") return "completed";
   if (ride.status === "cancelled") return "cancelled";
   if (ride.status === "expired" || isRideExpired(ride)) return "expired";
-  return "active";
+  // A posted ride that hasn't been cancelled/completed and whose date+time
+  // hasn't passed is UPCOMING (scheduled) — never "in progress". Posted rides
+  // have no separate started state; they simply expire once the time passes.
+  return "upcoming";
 }
 
 // Vehicle name / model validation — must be a real name, not blank, numbers
@@ -328,38 +331,25 @@ const getUserActiveRideStatus = async ({ userId, phone }) => {
     return { hasActiveCreatedRide: false, hasActiveJoinedRide: false, activeRide: null, activeType: null };
   }
 
-  // 1. Check if user is creator of an active Ride
-  const rideConditions = [];
-  if (targetUserId) rideConditions.push({ userId: targetUserId });
-  if (variants.length) rideConditions.push({ userPhone: { $in: variants } });
+  // ── What counts as "in progress" ───────────────────────────────────────────
+  // IMPORTANT (status correctness): a ride is "in progress" ONLY once the driver
+  // has actually STARTED the journey. That is a Live Ride whose status is "live"
+  // / "in_progress". A posted ride that is merely scheduled/upcoming, a Live Ride
+  // still in "scheduled" state, and a confirmed booking are all UPCOMING — they
+  // must NEVER be treated as an active/in-progress ride, otherwise posting or
+  // booking a ride for a future date wrongly blocks the user and shows
+  // "Active Ride in Progress". (Posted rides have no separate started state; once
+  // their departure time passes they simply expire — so they never qualify here.)
+  const LIVE_IN_PROGRESS = ["live", "in_progress"];
 
-  const activeCreatedRides = await Ride.find({
-    $or: rideConditions,
-    status: "active",
-  }).sort({ createdAt: -1 });
-
-  for (const r of activeCreatedRides) {
-    if (!isRideExpired(r)) {
-      return {
-        hasActiveCreatedRide: true,
-        hasActiveJoinedRide: false,
-        activeRide: r,
-        activeRideId: r._id,
-        activeType: "posted",
-        isCreator: true,
-        message: "You have already started a ride. You cannot join another ride until your current ride is completed or cancelled."
-      };
-    }
-  }
-
-  // 2. Check if user is host of an active LiveRide
+  // 1. User is HOST of a Live Ride that has actually started (live tracking on).
   const liveConditions = [];
   if (targetUserId) liveConditions.push({ hostId: targetUserId });
   if (variants.length) liveConditions.push({ hostPhone: { $in: variants } });
 
   const activeLiveRides = await LiveRide.find({
     $or: liveConditions,
-    status: { $in: ["scheduled", "live", "in_progress"] },
+    status: { $in: LIVE_IN_PROGRESS },
   }).sort({ createdAt: -1 });
 
   if (activeLiveRides.length > 0) {
@@ -370,38 +360,13 @@ const getUserActiveRideStatus = async ({ userId, phone }) => {
       activeRideId: activeLiveRides[0]._id,
       activeType: "live",
       isCreator: true,
-      message: "You have already started a ride. You cannot join another ride until your current ride is completed or cancelled."
+      message: "Your live ride is in progress. You cannot join another ride until it is completed or cancelled."
     };
   }
 
-  // 3. Check if user is an accepted passenger in an active Ride
-  const requestConditions = [];
-  if (targetUserId) requestConditions.push({ riderId: targetUserId });
-  if (variants.length) requestConditions.push({ riderPhone: { $in: variants } });
-
-  const joinedRequests = await RideRequest.find({
-    $or: requestConditions,
-    status: "accepted",
-  }).populate("rideId");
-
-  for (const req of joinedRequests) {
-    const r = req.rideId;
-    if (r && r.status === "active" && !isRideExpired(r)) {
-      return {
-        hasActiveCreatedRide: false,
-        hasActiveJoinedRide: true,
-        activeRide: r,
-        activeRideId: r._id,
-        activeType: "posted_passenger",
-        isCreator: false,
-        message: "You have already joined an active ride as a passenger."
-      };
-    }
-  }
-
-  // 4. Check if user is a confirmed passenger in an active LiveRide
+  // 2. User is a CONFIRMED passenger on a Live Ride that has actually started.
   const joinedLiveRides = await LiveRide.find({
-    status: { $in: ["scheduled", "live", "in_progress"] },
+    status: { $in: LIVE_IN_PROGRESS },
     passengers: {
       $elemMatch: {
         ...(variants.length ? { phone: { $in: variants } } : {}),
@@ -419,10 +384,11 @@ const getUserActiveRideStatus = async ({ userId, phone }) => {
       activeRideId: joinedLiveRides[0]._id,
       activeType: "live_passenger",
       isCreator: false,
-      message: "You have already joined an active live ride as a passenger."
+      message: "You are on a live ride that is in progress."
     };
   }
 
+  // Posted rides (scheduled/upcoming) and confirmed bookings are NOT in progress.
   return { hasActiveCreatedRide: false, hasActiveJoinedRide: false, activeRide: null, activeType: null };
 };
 
