@@ -17,6 +17,29 @@ function routeStops(route) {
   return seq.map((n) => ({ name: n, key: normStopKey(n) })).filter((s) => s.key);
 }
 
+// GET /api/bus-routes/locations
+// → every distinct stop / location name across all active Chennai routes
+// (starting points, destinations and intermediate stops), de-duplicated and
+// sorted alphabetically. Powers the "By stop / area" autocomplete dropdown.
+// Defined BEFORE /:number so "locations" isn't treated as a bus number.
+router.get("/locations", async (req, res) => {
+  try {
+    const rows = await BusRoute.find({ active: true }).select("from to stops").limit(2000).lean();
+    const byKey = new Map(); // normalised key → first-seen display name (dedupe)
+    for (const r of rows) {
+      if (!isChennaiRoute(r)) continue;
+      for (const s of routeStops(r)) {
+        if (!byKey.has(s.key)) byKey.set(s.key, s.name);
+      }
+    }
+    const list = [...byKey.values()].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" }));
+    return res.json({ success: true, data: list });
+  } catch (err) {
+    console.error("busRoute locations error:", err.message);
+    return res.json({ success: true, data: [] });
+  }
+});
+
 // GET /api/bus-routes/by-stop?q=<stop or area name>
 // → all buses that pass through that stop (busNumber, from, to, matchedStop).
 // Defined BEFORE /:number so "by-stop" isn't treated as a bus number.
