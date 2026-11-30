@@ -390,10 +390,18 @@ async function osrmPath(coords) {
 const routePathCache = new Map();
 router.post("/route-path", async (req, res) => {
   try {
-    const pts = (Array.isArray(req.body && req.body.points) ? req.body.points : [])
+    const rawPts = (Array.isArray(req.body && req.body.points) ? req.body.points : [])
       .map((p) => ({ lat: Number(p.lat), lon: Number(p.lon) }))
-      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon))
-      .slice(0, 25); // OSRM public limit safety
+      .filter((p) => Number.isFinite(p.lat) && Number.isFinite(p.lon));
+    // Drop consecutive duplicate / near-identical waypoints — OSRM can reject
+    // repeated coordinates, which would leave the map showing a straight line.
+    const pts = [];
+    for (const p of rawPts) {
+      const prev = pts[pts.length - 1];
+      if (prev && Math.abs(prev.lat - p.lat) < 0.0005 && Math.abs(prev.lon - p.lon) < 0.0005) continue;
+      pts.push(p);
+    }
+    pts.splice(25); // OSRM public limit safety
     if (pts.length < 2) return res.json({ geometry: null });
 
     const key = pts.map((p) => p.lat.toFixed(4) + "," + p.lon.toFixed(4)).join(";");
