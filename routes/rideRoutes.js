@@ -14,6 +14,7 @@ const Notification = require("../models/Notification");
 const RideRequest = require("../models/RideRequest");
 const Subscription = require("../models/Subscription");
 const LiveRide = require("../models/LiveRide");
+const BusRoute = require("../models/BusRoute");
 const planCtrl = require("../controllers/planController");
 
 // ============================================================
@@ -1213,6 +1214,179 @@ router.get("/search", async (req, res) => {
       error: "Server error while searching rides. Please try again.",
       message: "Server error while searching rides. Please try again.",
     });
+  }
+});
+
+// ============================================================
+// GET /api/rides/for-bus/:number — posted rides that travel along a bus route
+// ------------------------------------------------------------
+// Finds every ACTIVE posted ride (and active live ride) whose journey covers a
+// PORTION of the given bus route, in the SAME direction. A ride matches when its
+// boarding point maps to a bus-route stop at index iFrom and its dropping point
+// maps to a bus-route stop at index iTo, with iFrom < iTo (so reverse-direction
+// rides are excluded). Mapping uses the shared normalised stop-name key (handles
+// spelling / spacing variants) with a geo-proximity fallback when both sides have
+// coordinates. Reuses the exact posted-rides DB, the pre-payment privacy gate
+// (enrichRidesWithUser) and the seat accounting (confirmedCountsFor) — no
+// duplicate ride or booking system. Partial / intermediate segments are included
+// by design (NOT restricted to exact origin↔destination).
+// ============================================================
+router.get("/for-bus/:number", async (req, res) => {
+  try {
+    await sweepExpiredRides();
+
+    const { isChennaiRoute } = require("../utils/chennai");
+    const normKey = (s) => String(s || "").toUpperCase().replace(/[\s-]+/g, "");
+    const key = normKey(req.params.number);
+    if (!key) {
+      return res.status(400).json({ success: false, message: "Please enter a bus number." });
+    }
+
+    const busRoute = await BusRoute.findOne({ searchKey: key, active: true }).lean();
+    if (!busRoute || !isChennaiRoute(busRoute)) {
+      return res.status(404).json({
+        success: false,
+        code: "NOT_FOUND",
+        message: `No route found for bus number "${req.params.number}".`,
+      });
+    }
+
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+
+    // Ordered bus-route stop sequence: From → intermediate stops → To, each with
+    // a normalised key and (where stored) coordinates.
+    const normStopKey = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const busSeq = [
+      { name: busRoute.from, key: normStopKey(busRoute.from), lat: num(busRoute.fromLat), lon: num(busRoute.fromLon) },
+      ...((busRoute.stops || []).map((s) => ({ name: s.name, key: normStopKey(s.name), lat: num(s.lat), lon: num(s.lon) }))),
+      { name: busRoute.to, key: normStopKey(busRoute.to), lat: num(busRoute.toLat), lon: num(busRoute.toLon) },
+    ].filter((p) => p.name && p.key);
+
+    if (busSeq.length < 2) {
+      return res.status(200).json({ success: true, count: 0, route: { busNumber: busRoute.busNumber, from: busRoute.from, to: busRoute.to }, data: [] });
+    }
+
+    // Great-circle distance (km) — same formula used by /search.
+    const haversineKm = (aLat, aLon, bLat, bLon) => {
+      const toRad = (d) => (d * Math.PI) / 180;
+      const R = 6371;
+      const dLat = toRad(bLat - aLat), dLon = toRad(bLon - aLon);
+      const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLon / 2) ** 2;
+      return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+    };
+    // How close (km) a ride point must be to a bus stop to count as the same
+    // place when matching by coordinates. Bus stops are specific points, so this
+    // is tight (unlike the 25km "nearby" used for free-text Find Ride search).
+    const STOP_RADIUS_KM = num(process.env.BUS_STOP_MATCH_KM) || 2.5;
+
+    // Score how well a ride location (name + optional coords) matches a bus stop.
+    // 3 = exact normalised name, 2 = one name contains the other, 1 = geo within
+    // radius or shared significant token, 0 = no match.
+    const matchScore = (rName, rLat, rLon, busStop) => {
+      const a = normStopKey(rName);
+      const b = busStop.key;
+      let score = 0;
+      if (a && b) {
+        if (a === b) score = 3;
+        else if (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a))) score = 2;
+      }
+      if (score < 1) {
+        const rl = num(rLat), rn = num(rLon);
+        if (rl !== null && rn !== null && busStop.lat !== null && busStop.lon !== null) {
+          if (haversineKm(rl, rn, busStop.lat, busStop.lon) <= STOP_RADIUS_KM) score = 1;
+        }
+      }
+      return score;
+    };
+
+    // Best bus-route index for a ride location within [lo, hi]; -1 if none.
+    const bestBusIdx = (rName, rLat, rLon, lo, hi) => {
+      let best = { idx: -1, score: 0 };
+      for (let i = lo; i <= hi; i++) {
+        const s = matchScore(rName, rLat, rLon, busSeq[i]);
+        if (s > best.score) best = { idx: i, score: s };
+      }
+      return best;
+    };
+
+    // Candidate posted rides: active, not expired, with a free seat.
+    let candidates = (await Ride.find({ status: "active" }).sort({ createdAt: -1 }))
+      .filter((r) => !isRideExpired(r));
+
+    const matched = [];
+    for (const r of candidates) {
+      // Boarding (from or a stop, not the destination) must map to a bus stop
+      // that comes BEFORE the one the dropping (a stop or destination) maps to.
+      const rStops = (r.stops || []).map((s) => ({ name: s.name, lat: num(s.lat), lon: num(s.lon) }));
+      const rSeq = [
+        { name: r.from, lat: num(r.fromLat), lon: num(r.fromLon) },
+        ...rStops,
+        { name: r.to, lat: num(r.toLat), lon: num(r.toLon) },
+      ];
+      // Map the ride's boarding candidates (all but its last point) and dropping
+      // candidates (all but its first point) onto the bus route, then require a
+      // forward-ordered pair on BOTH routes (covers a real shared segment).
+      let fromIdx = -1, fromRideIdx = -1;
+      for (let i = 0; i < rSeq.length - 1; i++) {
+        const m = bestBusIdx(rSeq[i].name, rSeq[i].lat, rSeq[i].lon, 0, busSeq.length - 2);
+        if (m.idx >= 0) { fromIdx = m.idx; fromRideIdx = i; break; }
+      }
+      if (fromIdx < 0) continue;
+      let toIdx = -1;
+      for (let j = rSeq.length - 1; j > fromRideIdx; j--) {
+        const m = bestBusIdx(rSeq[j].name, rSeq[j].lat, rSeq[j].lon, fromIdx + 1, busSeq.length - 1);
+        if (m.idx >= 0) { toIdx = m.idx; break; }
+      }
+      if (toIdx < 0 || toIdx <= fromIdx) continue; // same direction, real segment
+
+      matched.push({
+        ride: r,
+        coveredFrom: busSeq[fromIdx].name,
+        coveredTo: busSeq[toIdx].name,
+        coveredCount: toIdx - fromIdx + 1,
+        isFullRoute: fromIdx === 0 && toIdx === busSeq.length - 1,
+      });
+    }
+
+    // Keep only rides that still have a free seat, then enrich (privacy gate +
+    // seat fields) exactly like the normal public listings.
+    let rides = matched.map((m) => m.ride);
+    if (rides.length) {
+      const counts = await confirmedCountsFor(rides.map((r) => r._id));
+      const okIds = new Set();
+      for (const r of rides) {
+        const total = typeof r.seatsAvailable === "number" ? r.seatsAvailable : 1;
+        if (total - (counts.get(String(r._id)) || 0) > 0) okIds.add(String(r._id));
+      }
+      const keptMatched = matched.filter((m) => okIds.has(String(m.ride._id)));
+      const enriched = await enrichRidesWithUser(keptMatched.map((m) => m.ride));
+      // Re-attach the covered-portion info to each enriched ride (same order).
+      const data = enriched.map((e, i) => ({
+        ...e,
+        coveredFrom: keptMatched[i].coveredFrom,
+        coveredTo: keptMatched[i].coveredTo,
+        coveredStops: keptMatched[i].coveredCount,
+        coversFullRoute: keptMatched[i].isFullRoute,
+      }));
+      // Fuller coverage first, then newest.
+      data.sort((a, b) => (b.coveredStops - a.coveredStops));
+      return res.status(200).json({
+        success: true,
+        count: data.length,
+        route: { busNumber: busRoute.busNumber, from: busRoute.from, to: busRoute.to, stops: busSeq.map((s) => s.name) },
+        data,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      count: 0,
+      route: { busNumber: busRoute.busNumber, from: busRoute.from, to: busRoute.to, stops: busSeq.map((s) => s.name) },
+      data: [],
+    });
+  } catch (err) {
+    console.error("ridesForBus error:", err.message);
+    return res.status(500).json({ success: false, message: "Could not load rides for this route. Please try again." });
   }
 });
 
