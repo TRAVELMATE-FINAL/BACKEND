@@ -68,6 +68,14 @@ const rideSchema = new mongoose.Schema(
     // Linked LiveRide if live tracking is enabled for this ride
     liveRideId: { type: mongoose.Schema.Types.ObjectId, ref: "LiveRide", index: true },
 
+    // ── Bus-route linkage ─────────────────────────────────────────
+    // When a ride is posted via the "Have a bus number? Auto-fill the route"
+    // flow, we record the EXACT bus number it was created for. Bus-number search
+    // then matches on this field only (exact), never by geography — so bus 102's
+    // rides never appear under bus 91, even when their routes share stops.
+    busNumber:  { type: String, default: "", trim: true, uppercase: true, index: true },
+    busRouteId: { type: mongoose.Schema.Types.ObjectId, ref: "BusRoute", default: null },
+
     // Vehicle info shown on Connect page (Figma)
     vehicle:      { type: String, default: "Bike", trim: true },     // "Car" | "Bike"
     vehicleModel: { type: String, default: "",     trim: true },     // e.g. "Swift"
