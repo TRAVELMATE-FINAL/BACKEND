@@ -1359,12 +1359,28 @@ router.get("/for-bus/:number", async (req, res) => {
       return res.status(200).json({ success: true, count: 0, route: { busNumber: busRoute.busNumber, from: busRoute.from, to: busRoute.to }, data: [] });
     }
 
-    // EXACT bus-number matching: return ONLY rides that were posted for THIS bus
-    // number (ride.busNumber === the searched number). No geography — so bus
-    // 102's rides never appear under bus 91, even when their routes share stops.
+    // EXACT bus matching. A ride belongs to THIS bus number when EITHER:
+    //   (a) it was posted with this exact bus number (ride.busNumber === key), or
+    //   (b) its entire route (from → stops → to) is IDENTICAL to this bus route
+    //       — this links older rides that were auto-filled from a bus route
+    //       before the busNumber field existed.
+    // No geography and no shared-stop matching, so bus 102's rides never show
+    // under bus 91 even when the routes share stops.
     const normNo = (s) => String(s || "").toUpperCase().replace(/[\s-]+/g, "");
-    let rides = (await Ride.find({ status: "active", busNumber: { $ne: "" } }).sort({ createdAt: -1 }))
-      .filter((r) => normNo(r.busNumber) === key && !isRideExpired(r));
+    // Collapse consecutive duplicate keys so "from=A, stops=[A,B,C], to=C"
+    // compares equal to "from=A, stops=[B], to=C" (admin stores stops with or
+    // without the endpoints).
+    const seqKey = (names) => {
+      const out = [];
+      for (const n of names.filter(Boolean).map((x) => normStopKey(x)).filter(Boolean)) {
+        if (out[out.length - 1] !== n) out.push(n);
+      }
+      return out.join(">");
+    };
+    const busRouteKey = seqKey(busSeq.map((s) => s.name));
+    const rideRouteKey = (r) => seqKey([r.from, ...((r.stops || []).map((s) => s && s.name)), r.to]);
+    let rides = (await Ride.find({ status: "active" }).sort({ createdAt: -1 }))
+      .filter((r) => !isRideExpired(r) && (normNo(r.busNumber) === key || rideRouteKey(r) === busRouteKey));
 
     // Only rides that still have a free seat.
     if (rides.length) {
