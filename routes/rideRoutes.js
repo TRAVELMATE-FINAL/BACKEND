@@ -6,6 +6,35 @@ const express = require("express");
 const router = express.Router();
 const crypto = require("crypto");
 const mongoose = require("mongoose");
+const axios = require("axios");
+
+// ── Lightweight Chennai geocoder (Nominatim) with a process-level cache ──────
+// Admin bus-route stops are often stored WITHOUT coordinates. To match posted
+// rides to a bus route by geography we resolve each stop name to lat/lon once
+// and cache it for the server's lifetime (so repeat bus-number searches are
+// instant and we stay well within Nominatim's rate limits).
+const _geoCache = new Map(); // normalized name -> {lat,lon} | null
+async function geocodeChennaiPlace(name) {
+  const keyN = String(name || "").trim().toLowerCase();
+  if (!keyN) return null;
+  if (_geoCache.has(keyN)) return _geoCache.get(keyN);
+  try {
+    const r = await axios.get("https://nominatim.openstreetmap.org/search", {
+      params: { q: `${name}, Chennai, Tamil Nadu, India`, format: "json", limit: 1, countrycodes: "in" },
+      headers: { "User-Agent": "Vooggly/1.0 (ride-matching)" },
+      timeout: 8000,
+    });
+    const hit = Array.isArray(r.data) && r.data[0];
+    const lat = hit ? Number(hit.lat) : null;
+    const lon = hit ? Number(hit.lon) : null;
+    const val = (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 6 && lat <= 37 && lon >= 68 && lon <= 98)
+      ? { lat, lon } : null;
+    _geoCache.set(keyN, val);
+    return val;
+  } catch (_e) {
+    return null; // transient — not cached, retried next time
+  }
+}
 
 const Ride = require("../models/Ride");
 const User = require("../models/User");
@@ -1232,6 +1261,17 @@ router.get("/for-bus/:number", async (req, res) => {
       return res.status(200).json({ success: true, count: 0, route: { busNumber: busRoute.busNumber, from: busRoute.from, to: busRoute.to }, data: [] });
     }
 
+    // Admin bus stops frequently have NO coordinates, so geo-matching rides to
+    // the route fails and nothing shows. Resolve each stop's coordinates by name
+    // (cached) so rides whose endpoints sit along the corridor can be matched —
+    // this is what makes posted rides discoverable by bus number.
+    await Promise.all(busSeq.map(async (p) => {
+      if (p.lat == null || p.lon == null) {
+        const g = await geocodeChennaiPlace(p.name);
+        if (g) { p.lat = g.lat; p.lon = g.lon; }
+      }
+    }));
+
     // Great-circle distance (km) — same formula used by /search.
     const haversineKm = (aLat, aLon, bLat, bLon) => {
       const toRad = (d) => (d * Math.PI) / 180;
@@ -1243,7 +1283,7 @@ router.get("/for-bus/:number", async (req, res) => {
     // How close (km) a ride point must be to a bus stop to count as the same
     // place when matching by coordinates. Bus stops are specific points, so this
     // is tight (unlike the 25km "nearby" used for free-text Find Ride search).
-    const STOP_RADIUS_KM = num(process.env.BUS_STOP_MATCH_KM) || 2.5;
+    const STOP_RADIUS_KM = num(process.env.BUS_STOP_MATCH_KM) || 6;
 
     // Score how well a ride location (name + optional coords) matches a bus stop.
     // 3 = exact normalised name, 2 = one name contains the other, 1 = geo within
@@ -1254,7 +1294,10 @@ router.get("/for-bus/:number", async (req, res) => {
       let score = 0;
       if (a && b) {
         if (a === b) score = 3;
-        else if (a.length >= 4 && b.length >= 4 && (a.includes(b) || b.includes(a))) score = 2;
+        // Substring either way (e.g. ride "…omrservicerd…" contains bus stop
+        // "omr"). Allow short-but-meaningful stop names (≥3) so "OMR", "T.Nagar"
+        // etc. still match.
+        else if (a.length >= 3 && b.length >= 3 && (a.includes(b) || b.includes(a))) score = 2;
       }
       if (score < 1) {
         const rl = num(rLat), rn = num(rLon);
