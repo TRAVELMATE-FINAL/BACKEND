@@ -14,26 +14,36 @@ const axios = require("axios");
 // and cache it for the server's lifetime (so repeat bus-number searches are
 // instant and we stay well within Nominatim's rate limits).
 const _geoCache = new Map(); // normalized name -> {lat,lon} | null
+const _inIndia = (la, lo) => Number.isFinite(la) && Number.isFinite(lo) && la >= 6 && la <= 37 && lo >= 68 && lo <= 98;
+async function _nominatim(q) {
+  try {
+    const r = await axios.get("https://nominatim.openstreetmap.org/search", {
+      params: { q, format: "json", limit: 1, countrycodes: "in" },
+      headers: { "User-Agent": "Vooggly/1.0 (ride-matching)" }, timeout: 8000,
+    });
+    const h = Array.isArray(r.data) && r.data[0];
+    return h ? { lat: Number(h.lat), lon: Number(h.lon) } : null;
+  } catch (_e) { return null; }
+}
+async function _photon(q) {
+  // Keyless, CORS-open, NOT rate-limited like Nominatim — reliable fallback.
+  try {
+    const r = await axios.get("https://photon.komoot.io/api/", { params: { q, limit: 1 }, timeout: 8000 });
+    const f = r.data && Array.isArray(r.data.features) && r.data.features[0];
+    const c = f && f.geometry && f.geometry.coordinates; // [lon, lat]
+    return c ? { lat: Number(c[1]), lon: Number(c[0]) } : null;
+  } catch (_e) { return null; }
+}
 async function geocodeChennaiPlace(name) {
   const keyN = String(name || "").trim().toLowerCase();
   if (!keyN) return null;
   if (_geoCache.has(keyN)) return _geoCache.get(keyN);
-  try {
-    const r = await axios.get("https://nominatim.openstreetmap.org/search", {
-      params: { q: `${name}, Chennai, Tamil Nadu, India`, format: "json", limit: 1, countrycodes: "in" },
-      headers: { "User-Agent": "Vooggly/1.0 (ride-matching)" },
-      timeout: 8000,
-    });
-    const hit = Array.isArray(r.data) && r.data[0];
-    const lat = hit ? Number(hit.lat) : null;
-    const lon = hit ? Number(hit.lon) : null;
-    const val = (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 6 && lat <= 37 && lon >= 68 && lon <= 98)
-      ? { lat, lon } : null;
-    _geoCache.set(keyN, val);
-    return val;
-  } catch (_e) {
-    return null; // transient — not cached, retried next time
-  }
+  const q = `${name}, Chennai, Tamil Nadu, India`;
+  let g = await _nominatim(q);
+  if (!g || !_inIndia(g.lat, g.lon)) g = await _photon(q); // fallback
+  const val = (g && _inIndia(g.lat, g.lon)) ? { lat: g.lat, lon: g.lon } : null;
+  if (val) _geoCache.set(keyN, val); // cache only successes so misses retry
+  return val;
 }
 
 const Ride = require("../models/Ride");
@@ -1265,12 +1275,16 @@ router.get("/for-bus/:number", async (req, res) => {
     // the route fails and nothing shows. Resolve each stop's coordinates by name
     // (cached) so rides whose endpoints sit along the corridor can be matched —
     // this is what makes posted rides discoverable by bus number.
-    await Promise.all(busSeq.map(async (p) => {
+    // Sequential (not parallel): Nominatim rate-limits simultaneous requests and
+    // returns empty for most, which left stops without coordinates and matched
+    // nothing. One at a time + Photon fallback resolves them reliably; results
+    // are cached so repeat searches are instant.
+    for (const p of busSeq) {
       if (p.lat == null || p.lon == null) {
         const g = await geocodeChennaiPlace(p.name);
         if (g) { p.lat = g.lat; p.lon = g.lon; }
       }
-    }));
+    }
 
     // Great-circle distance (km) — same formula used by /search.
     const haversineKm = (aLat, aLon, bLat, bLon) => {
