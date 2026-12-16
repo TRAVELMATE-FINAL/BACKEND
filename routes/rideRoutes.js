@@ -1144,6 +1144,89 @@ router.get("/search", async (req, res) => {
     scored.sort((a, b) => (b.exactScore - a.exactScore) || (a.dist - b.dist));
     let rides = scored.map((s) => s.ride);
 
+    // ── Bus-corridor enrichment ──────────────────────────────────────────
+    // Area search must ALSO surface rides that travel ALONG an admin bus route
+    // passing through the searched area — even when the ride didn't list that
+    // area among its own from/to/stops. Example: searching an OMR stop should
+    // show a ride going along an OMR bus corridor. Purely additive + guarded, so
+    // it can never break or shrink the normal results.
+    try {
+      const { isChennaiRoute } = require("../utils/chennai");
+      const nk = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      const CORRIDOR_KM = num(process.env.CORRIDOR_MATCH_KM) || 6;
+      // Best matching index of a point (name + optional coords) on a corridor
+      // sequence within [lo, hi]; -1 if none. Name substring OR geo proximity.
+      const idxOn = (term, gLat, gLon, seq, lo, hi) => {
+        const a = nk(term);
+        let best = { idx: -1, score: 0 };
+        for (let i = lo; i <= hi; i++) {
+          const b = seq[i].key; let sc = 0;
+          if (a && b) { if (a === b) sc = 3; else if (a.length >= 3 && b.length >= 3 && (a.includes(b) || b.includes(a))) sc = 2; }
+          if (sc < 1 && gLat != null && gLon != null && seq[i].lat != null && seq[i].lon != null
+              && haversineKm(gLat, gLon, seq[i].lat, seq[i].lon) <= CORRIDOR_KM) sc = 1;
+          if (sc > best.score) best = { idx: i, score: sc };
+        }
+        return best.idx;
+      };
+      const haveFrom = !!fromT || hasFromGeo;
+      if (haveFrom) {
+        const haveTo = !!toT || hasToGeo;
+        const nkFrom = nk(fromT), nkTo = nk(toT);
+        const busRoutes = await BusRoute.find({ active: true })
+          .select("busNumber from to stops fromLat fromLon toLat toLon").limit(80).lean();
+        // All active, non-expired rides respecting the gender/vehicle filters —
+        // this is the pool to pull corridor matches from (broader than the text
+        // pre-filtered `candidates`, which is the whole point).
+        const poolQ = { status: "active" };
+        if (genderT) poolQ.gender = { $regex: `^${escapeRx(genderT)}$`, $options: "i" };
+        let pool = (await Ride.find(poolQ).lean()).filter((r) => !isRideExpired(r));
+        if (vehicleT) pool = pool.filter((r) => String(r.vehicle || "").trim().toLowerCase() === vehicleT);
+        const already = new Set(rides.map((r) => String(r._id)));
+
+        for (const br of busRoutes) {
+          if (!isChennaiRoute(br)) continue;
+          // Cheap name pre-filter: skip routes whose stops don't mention the
+          // searched area at all (avoids geocoding every route on every search).
+          const stopKeys = [br.from, ...((br.stops || []).map((s) => s.name)), br.to].filter(Boolean).map(nk);
+          const nameHit = (t) => t && stopKeys.some((k) => k && (k.includes(t) || t.includes(k)));
+          if (!nameHit(nkFrom) && !(haveTo && nameHit(nkTo)) && !hasFromGeo) continue;
+
+          const seq = [
+            { name: br.from, key: nk(br.from), lat: num(br.fromLat), lon: num(br.fromLon) },
+            ...((br.stops || []).map((s) => ({ name: s.name, key: nk(s.name), lat: num(s.lat), lon: num(s.lon) }))),
+            { name: br.to, key: nk(br.to), lat: num(br.toLat), lon: num(br.toLon) },
+          ].filter((p) => p.name && p.key);
+          if (seq.length < 2) continue;
+          // Geocode stops lacking coordinates (cached) so geo-matching works.
+          for (const p of seq) {
+            if (p.lat == null || p.lon == null) {
+              const g = await geocodeChennaiPlace(p.name);
+              if (g) { p.lat = g.lat; p.lon = g.lon; }
+            }
+          }
+          // Where does the searched from (→ to) sit on this corridor?
+          const fOn = idxOn(fromT, fLat, fLon, seq, 0, seq.length - 1);
+          if (fOn < 0) continue;
+          let tOn = seq.length - 1;
+          if (haveTo) { tOn = idxOn(toT, tLat, tLon, seq, fOn + 1, seq.length - 1); if (tOn < 0) continue; }
+
+          // Rides travelling along this corridor that cover the searched segment.
+          for (const r of pool) {
+            const id = String(r._id);
+            if (already.has(id)) continue;
+            const rFrom = idxOn(r.from, num(r.fromLat), num(r.fromLon), seq, 0, seq.length - 2);
+            if (rFrom < 0) continue;
+            const rTo = idxOn(r.to, num(r.toLat), num(r.toLon), seq, rFrom + 1, seq.length - 1);
+            if (rTo <= rFrom) continue;
+            if (fOn < rFrom || fOn > rTo) continue;            // searched boarding inside ride's covered segment
+            if (haveTo && (tOn < rFrom || tOn > rTo)) continue; // searched dropping inside it too
+            already.add(id);
+            rides.push(r);
+          }
+        }
+      }
+    } catch (e) { console.warn("corridor enrich skipped:", e.message); }
+
     // ── Only show rides that still have a free seat ──────────────────────
     // Confirmed (accepted) requests occupy seats; a ride whose seats are all
     // taken is hidden from search.
