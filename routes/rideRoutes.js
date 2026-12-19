@@ -8,6 +8,9 @@ const crypto = require("crypto");
 const mongoose = require("mongoose");
 const axios = require("axios");
 
+// Auto-complete live rides that have been tracking for 24h (server-side).
+const { expireStaleLiveRides } = require("../utils/expireLiveRides");
+
 // ── Lightweight Chennai geocoder (Nominatim) with a process-level cache ──────
 // Admin bus-route stops are often stored WITHOUT coordinates. To match posted
 // rides to a bus route by geography we resolve each stop name to lat/lon once
@@ -361,6 +364,11 @@ const resolveUser = async ({ userId, phone }) => {
 // Check if a user currently has an active ride they created (as driver) OR an active ride they joined (as passenger).
 // Validates using the user's ID as well as their phone number.
 const getUserActiveRideStatus = async ({ userId, phone }) => {
+  // First auto-complete any live ride that has been running >= 24h. This makes
+  // the Active Ride warning clear on the very next status read, with no cron and
+  // regardless of whether the host's device is online.
+  await expireStaleLiveRides();
+
   const user = await resolveUser({ userId, phone });
   const targetUserId = user?._id || (userId && mongoose.Types.ObjectId.isValid(userId) ? userId : null);
   const targetPhone = user?.phone || normalizePhone(phone);
@@ -1250,6 +1258,9 @@ router.get("/search", async (req, res) => {
     // dropping) and are tagged isLive so the card routes to the live join flow.
     const liveResults = [];
     try {
+      // Auto-complete stale (24h) live rides first so expired ones never appear
+      // as live results in Find Ride.
+      await expireStaleLiveRides();
       const liveRides = await LiveRide.find({ status: { $in: ["scheduled", "live", "in_progress"] } }).sort({ createdAt: -1 });
       for (const lr of liveRides) {
         const stopPts = (lr.stops || []).map((s) => ({ lat: s.lat, lon: s.lon, name: s.name }));

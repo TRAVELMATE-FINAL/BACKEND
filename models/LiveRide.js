@@ -72,8 +72,18 @@ const liveRideSchema = new mongoose.Schema(
 
     // scheduled  → posted in advance, NOT yet tracking (no location shared)
     // live       → journey started by the host, GPS tracking is active
-    // completed/ended → journey finished (terminal); cancelled → called off
-    status: { type: String, enum: ["scheduled", "live", "in_progress", "ended", "completed", "cancelled"], default: "scheduled", index: true },
+    // completed/ended → journey finished manually (terminal); cancelled → called off
+    // expired    → auto-completed by the backend after 24h of tracking (terminal)
+    status: { type: String, enum: ["scheduled", "live", "in_progress", "ended", "completed", "cancelled", "expired"], default: "scheduled", index: true },
+
+    // How the ride reached a terminal state — lets admin/history tell a manual
+    // completion apart from an automatic 24h timeout.
+    //   ""            → still running / scheduled
+    //   "manual"      → host tapped Stop / Complete
+    //   "auto_timeout"→ backend auto-expired it after 24h (see utils/expireLiveRides)
+    endReason: { type: String, enum: ["", "manual", "auto_timeout"], default: "" },
+    // Timestamp of the automatic 24h expiry (null unless auto-expired).
+    autoExpiredAt: { type: Date, default: null },
 
     // Latest GPS position pushed by the host device.
     currentLat: { type: Number, default: null },

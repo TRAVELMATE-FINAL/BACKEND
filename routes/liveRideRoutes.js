@@ -14,6 +14,7 @@ const Subscription = require("../models/Subscription");
 const Notification = require("../models/Notification");
 const planCtrl = require("../controllers/planController");
 const { getUserActiveRideStatus } = require("./rideRoutes");
+const { expireStaleLiveRides } = require("../utils/expireLiveRides");
 
 const normalizePhone = (raw) => {
   const digits = String(raw || "").replace(/\D/g, "");
@@ -79,7 +80,8 @@ function toScheduledAt(dateStr, timeStr) {
 }
 
 // A live ride is "finished" once it reaches any terminal status.
-const TERMINAL = ["ended", "completed", "cancelled"];
+// "expired" = auto-completed after 24h of tracking (see utils/expireLiveRides).
+const TERMINAL = ["ended", "completed", "cancelled", "expired"];
 
 // When a scheduled ride's start time arrives, remind the host ONCE to begin the
 // journey. Called opportunistically from the list endpoint (no cron needed) so
@@ -361,8 +363,10 @@ router.get("/", async (req, res) => {
   try {
     const member = await requireMember(req.query.phone, res);
     if (!member) return;
-    // Opportunistically remind hosts whose scheduled start time has arrived.
+    // Opportunistically remind hosts whose scheduled start time has arrived, and
+    // auto-complete any live ride that has been tracking for 24h.
     await sweepDueScheduledLiveRides();
+    await expireStaleLiveRides();
     const rides = await LiveRide.find({ status: { $in: ["scheduled", "live", "in_progress"] } })
       .sort({ status: 1, scheduledAt: 1, startedAt: -1 })
       .limit(100);
@@ -574,7 +578,7 @@ router.post("/:id/stop", async (req, res) => {
     if (!ride) return res.status(404).json({ success: false, message: "Live ride not found." });
     if (!samePhone(ride.hostPhone, phone)) return res.status(403).json({ success: false, message: "Only the host can stop this ride." });
     if (TERMINAL.includes(ride.status)) return res.json({ success: true, data: publicView(ride, phone) });
-    ride.status = "completed"; ride.endedAt = new Date();
+    ride.status = "completed"; ride.endReason = "manual"; ride.endedAt = new Date();
     await ride.save();
 
     if (ride.rideId) {

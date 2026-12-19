@@ -194,9 +194,27 @@ function startSelfPing() {
   console.log("Self-ping enabled ->", targetUrl, "(every 10 min)");
 }
 
+// ----- Auto-complete stale live rides (server-side, no cron needed) -----
+// Any live ride that has been tracking for 24h is marked terminal automatically,
+// so the host stops seeing "Active Ride in Progress" and can post/join again —
+// even if their device is offline, logged out, or closed. Runs on an interval
+// in addition to the opportunistic sweeps on status reads.
+function startLiveRideAutoExpiry() {
+  try {
+    var expireStaleLiveRides = require("./utils/expireLiveRides").expireStaleLiveRides;
+    var SWEEP_MS = 15 * 60 * 1000; // every 15 minutes
+    setTimeout(function () { expireStaleLiveRides(); }, 60 * 1000); // once shortly after boot
+    setInterval(function () { expireStaleLiveRides(); }, SWEEP_MS);
+    console.log("Live-ride auto-expiry enabled (every 15 min, 24h window)");
+  } catch (e) {
+    console.warn("Could not start live-ride auto-expiry:", e.message);
+  }
+}
+
 // ----- Start -----
 var PORT = process.env.PORT || 5000;
 app.listen(PORT, function () {
   console.log("Server running on http://localhost:" + PORT);
   startSelfPing();
+  startLiveRideAutoExpiry();
 });
